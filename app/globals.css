@@ -1,5 +1,3 @@
-@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Saira+Condensed:wght@700;800;900&display=swap");
-
 :root {
   --ink: #171717;
   --paper: #f6f0df;
@@ -24,7 +22,7 @@ html {
     linear-gradient(90deg, rgba(23, 23, 23, 0.04) 1px, transparent 1px) 0 0 / 18px 18px,
     linear-gradient(0deg, rgba(23, 23, 23, 0.04) 1px, transparent 1px) 0 0 / 18px 18px,
     var(--paper);
-  font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
   font-size: 15px;
 }
 
@@ -69,16 +67,18 @@ a {
 }
 
 .font-display {
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
 }
 
 .font-mono {
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
 }
 
 .shell {
-  min-height: 100vh;
-  padding-bottom: 6.5rem;
+  min-height: 100dvh;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: calc(6.5rem + env(safe-area-inset-bottom));
   color: var(--ink);
 }
 
@@ -86,6 +86,7 @@ a {
   position: sticky;
   top: 0;
   z-index: 30;
+  padding-top: env(safe-area-inset-top);
   border-bottom: 2px solid var(--ink);
   background: rgba(255, 249, 234, 0.95);
   backdrop-filter: blur(8px);
@@ -117,7 +118,7 @@ a {
 
 .brand-title {
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.3rem;
   font-weight: 900;
   line-height: 1;
@@ -127,7 +128,7 @@ a {
 .eyebrow {
   margin: 0;
   color: var(--muted);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.66rem;
   font-weight: 800;
   letter-spacing: 0;
@@ -184,7 +185,7 @@ a {
 
 .black-head-title {
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.45rem;
   font-weight: 900;
   line-height: 1;
@@ -193,7 +194,7 @@ a {
 .black-head-subtitle {
   margin: 0.12rem 0 0;
   color: #d4d4d4;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.66rem;
   font-weight: 800;
   text-transform: uppercase;
@@ -234,7 +235,7 @@ a {
 .section-title,
 .player-name {
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-weight: 900;
   line-height: 1;
 }
@@ -267,7 +268,7 @@ a {
 
 .field span {
   color: var(--muted);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.64rem;
   font-weight: 900;
   text-transform: uppercase;
@@ -276,12 +277,55 @@ a {
 .input,
 .select {
   width: 100%;
-  height: 2.35rem;
+  min-height: 44px;
+  height: 44px;
   border: 2px solid #d4d4d4;
   background: white;
   padding: 0 0.65rem;
   color: var(--ink);
+  font-size: 16px;
   outline: none;
+}
+
+.code-input {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.join-fields {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.lobby-setup-head,
+.cap-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.cap-pill {
+  display: inline-flex;
+  align-items: center;
+  border: 2px solid var(--ink);
+  padding: 0.22rem 0.55rem;
+  color: white;
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 0.66rem;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.cap-pill.green {
+  background: var(--green);
+}
+
+.cap-pill.blue {
+  background: var(--blue);
 }
 
 .input:focus,
@@ -293,14 +337,14 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.35rem;
+  min-height: 44px;
   border: 2px solid var(--ink);
   background: white;
-  padding: 0 0.7rem;
+  padding: 0 0.75rem;
   gap: 0.4rem;
   color: var(--ink);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
-  font-size: 0.72rem;
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 0.74rem;
   font-weight: 900;
   text-transform: uppercase;
   box-shadow: 3px 3px 0 var(--ink);
@@ -333,7 +377,8 @@ a {
 }
 
 .btn.icon {
-  width: 2.35rem;
+  width: 44px;
+  height: 44px;
   padding: 0;
 }
 
@@ -345,17 +390,17 @@ a {
 }
 
 .budget-card {
-  display: none;
+  display: block;
   border: 2px solid var(--ink);
   background: white;
-  padding: 0.3rem 0.6rem;
+  padding: 0.25rem 0.5rem;
   text-align: right;
   box-shadow: 3px 3px 0 var(--ink);
 }
 
 .budget-number {
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.35rem;
   font-weight: 900;
   line-height: 1;
@@ -386,7 +431,7 @@ a {
 .spin-card-label {
   margin: 0;
   color: var(--orange);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.64rem;
   font-weight: 800;
   text-transform: uppercase;
@@ -402,7 +447,7 @@ a {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.6rem;
   font-weight: 900;
   line-height: 1;
@@ -410,17 +455,22 @@ a {
 
 .filters {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.5rem;
   margin-top: 0.6rem;
   color: #525252;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.68rem;
   font-weight: 800;
   text-transform: uppercase;
 }
 
+.filters > .input {
+  grid-column: 1 / -1;
+}
+
 .position-filter-row {
+  grid-column: 1 / -1;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(2.35rem, 1fr));
   width: 100%;
@@ -436,13 +486,13 @@ a {
 
 .sort-filter {
   display: grid;
-  min-width: 9rem;
+  min-width: 0;
   gap: 0.3rem;
 }
 
 .sort-filter span {
   color: var(--muted);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.64rem;
   font-weight: 900;
   text-align: center;
@@ -450,8 +500,8 @@ a {
 }
 
 .sort-filter .select {
-  min-width: 9rem;
-  padding-inline: 0.6rem;
+  min-width: 0;
+  padding-inline: 0.5rem;
   text-align: center;
   text-align-last: center;
 }
@@ -507,7 +557,7 @@ a {
   text-overflow: ellipsis;
   white-space: nowrap;
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.1rem;
   font-weight: 900;
   line-height: 1;
@@ -518,7 +568,7 @@ a {
   background: var(--green);
   padding: 0.12rem 0.4rem;
   color: white;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.66rem;
   font-weight: 900;
 }
@@ -541,7 +591,7 @@ a {
 
 .stat strong {
   display: block;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.72rem;
   font-weight: 900;
   line-height: 1;
@@ -549,7 +599,7 @@ a {
 
 .stat span {
   color: var(--muted);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.56rem;
   font-weight: 800;
   text-transform: uppercase;
@@ -685,7 +735,7 @@ a {
   border-radius: 999px;
   background: var(--ink);
   color: white;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.85rem;
   font-weight: 900;
   line-height: 1;
@@ -711,7 +761,7 @@ a {
   background: var(--chalk);
   color: var(--ink);
   box-shadow: 3px 3px 0 var(--ink);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.68rem;
   font-weight: 900;
   line-height: 1.2;
@@ -733,7 +783,9 @@ a {
 .court-slot.SF .lineup-tooltip,
 .court-slot.C .lineup-tooltip,
 .mobile-slot:first-child .lineup-tooltip,
-.mobile-slot:nth-child(2) .lineup-tooltip {
+.mobile-slot:nth-child(2) .lineup-tooltip,
+.mini-slot:first-child .lineup-tooltip,
+.mini-slot:nth-child(2) .lineup-tooltip {
   --tooltip-shift-x: 0px;
   left: 0;
 }
@@ -741,7 +793,9 @@ a {
 .court-slot.SG .lineup-tooltip,
 .court-slot.PF .lineup-tooltip,
 .mobile-slot:nth-last-child(1) .lineup-tooltip,
-.mobile-slot:nth-last-child(2) .lineup-tooltip {
+.mobile-slot:nth-last-child(2) .lineup-tooltip,
+.mini-slot:nth-last-child(1) .lineup-tooltip,
+.mini-slot:nth-last-child(2) .lineup-tooltip {
   --tooltip-shift-x: 0px;
   right: 0;
   left: auto;
@@ -763,7 +817,7 @@ a {
 .court-label {
   position: relative;
   z-index: 2;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.6rem;
   font-weight: 900;
   line-height: 1;
@@ -837,7 +891,7 @@ a {
 }
 
 .mobile-slot strong {
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.2rem;
   font-weight: 900;
   line-height: 1;
@@ -881,7 +935,7 @@ a {
   display: block;
   margin-top: 0.12rem;
   overflow-wrap: anywhere;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.7rem;
   font-weight: 900;
   line-height: 0.95;
@@ -891,7 +945,7 @@ a {
 .tianna-callout span {
   display: block;
   color: #525252;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.62rem;
   font-weight: 900;
   text-transform: uppercase;
@@ -914,7 +968,7 @@ a {
 .tianna-metric strong {
   display: block;
   overflow-wrap: anywhere;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.72rem;
   font-weight: 900;
   line-height: 1.1;
@@ -923,7 +977,7 @@ a {
 .tianna-metric span,
 .tianna-list span {
   color: var(--muted);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.56rem;
   font-weight: 900;
   text-transform: uppercase;
@@ -965,7 +1019,7 @@ a {
   display: block;
   margin-top: 0.15rem;
   overflow-wrap: anywhere;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.2rem;
   font-weight: 900;
   line-height: 1;
@@ -994,7 +1048,7 @@ a {
 
 .record {
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 3rem;
   font-weight: 900;
   line-height: 0.95;
@@ -1003,7 +1057,7 @@ a {
 .grade {
   margin: 0.3rem 0 0;
   color: var(--blue);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.8rem;
   font-weight: 900;
   text-transform: uppercase;
@@ -1058,7 +1112,7 @@ a {
   padding: 0.22rem;
   color: #737373;
   text-align: center;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.6rem;
   font-weight: 900;
 }
@@ -1078,12 +1132,26 @@ a {
   font-weight: 700;
 }
 
+.notice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
 .error {
   border: 2px solid #b91c1c;
   background: #fef2f2;
   padding: 0.6rem;
   color: #7f1d1d;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.75rem;
   font-weight: 800;
 }
@@ -1118,7 +1186,7 @@ a {
 
 .empty-state h2 {
   margin: 0;
-  font-family: "Saira Condensed", ui-sans-serif, system-ui;
+  font-family: var(--font-display), ui-sans-serif, system-ui;
   font-size: 1.7rem;
   font-weight: 900;
   line-height: 1;
@@ -1153,7 +1221,11 @@ a {
   }
 
   .budget-card {
-    display: block;
+    padding: 0.3rem 0.6rem;
+  }
+
+  .join-fields {
+    grid-template-columns: 0.85fr 1.15fr;
   }
 
   .setup-row {
@@ -1179,6 +1251,15 @@ a {
     align-items: end;
   }
 
+  .filters > .input {
+    grid-column: auto;
+  }
+
+  .sort-filter,
+  .sort-filter .select {
+    min-width: 9rem;
+  }
+
   .position-filter-row {
     grid-column: 1 / -1;
     width: auto;
@@ -1189,6 +1270,24 @@ a {
 @media (min-width: 1024px) {
   .shell {
     padding-bottom: 0;
+  }
+
+  .input,
+  .select {
+    min-height: 2.35rem;
+    height: 2.35rem;
+    font-size: inherit;
+  }
+
+  .btn {
+    min-height: 2.35rem;
+    padding: 0 0.7rem;
+    font-size: 0.72rem;
+  }
+
+  .btn.icon {
+    width: 2.35rem;
+    height: 2.35rem;
   }
 
   .page-grid {
@@ -1202,6 +1301,7 @@ a {
   .page-grid > .home-create,
   .page-grid > .home-join {
     grid-column: auto;
+    align-content: start;
   }
 
   .game-grid {
@@ -1214,7 +1314,35 @@ a {
   .game-grid-draft {
     max-width: 98rem;
     grid-template-columns: minmax(220px, 0.72fr) minmax(360px, 1.08fr) minmax(300px, 0.9fr);
+    grid-template-rows: auto 1fr;
     gap: 0.75rem;
+  }
+
+  .game-grid-draft .draft-controls {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .game-grid-draft .draft-opponents {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+  }
+
+  .game-grid-draft .draft-opponents .mini-slot .lineup-tooltip {
+    --tooltip-shift-x: 0px;
+    left: 0;
+    right: auto;
+  }
+
+  .game-grid-draft .draft-board {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+
+  .game-grid-draft .side {
+    grid-column: 3;
+    grid-row: 1 / span 2;
   }
 
   .draft-controls,

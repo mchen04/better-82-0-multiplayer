@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, Crown, Play, Shuffle, Swords, Trophy } from "lucide-react";
 import { Header } from "./home-app";
 import { formatStat, HARD_CAP_AMOUNT, SOFT_CAP_AMOUNT } from "@/lib/rules";
@@ -20,12 +20,25 @@ import {
 
 type ActionName = "settings" | "start" | "spin" | "reroll-team" | "reroll-decade" | "pick" | "move-pick" | "next-match";
 
+const ACTIVE_POLL_MS = 1000;
+const RESULTS_POLL_MS = 4000;
+const IDLE_PAUSE_MS = 120_000;
+
 function tokenKey(code: string) {
   return `better82:${code.toUpperCase()}:token`;
 }
 
+class TerminalLobbyError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export function LobbyApp({ code }: { code: string }) {
   const [token, setToken] = useState<string | null>(null);
+  const [tokenReady, setTokenReady] = useState(false);
   const [name, setName] = useState("Friend");
   const [state, setState] = useState<PublicLobbyState | null>(null);
   const [selected, setSelected] = useState<Candidate | null>(null);
@@ -33,13 +46,20 @@ export function LobbyApp({ code }: { code: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [pollPaused, setPollPaused] = useState(false);
   const [lastTiannaPick, setLastTiannaPick] = useState<TiannaPickReview | null>(null);
   const stateVersionRef = useRef<number | null>(null);
   const stateTokenRef = useRef<string | null>(null);
+  const lobbyStatusRef = useRef<PublicLobbyState["status"] | null>(null);
+  const lastInputAtRef = useRef<number>(Date.now());
+  const terminalRef = useRef<boolean>(false);
 
   useEffect(() => {
     const saved = localStorage.getItem(tokenKey(code));
-    if (saved) setToken(saved);
+    const savedName = localStorage.getItem("better82:playerName")?.trim();
+    if (savedName) setName(savedName);
+    setToken(saved);
+    setTokenReady(true);
   }, [code]);
 
   const fetchLobbyState = useCallback(async (sinceVersion?: number | null) => {
@@ -51,13 +71,19 @@ export function LobbyApp({ code }: { code: string }) {
     const response = await fetch(url, { cache: "no-store" });
     if (response.status === 204) return null;
     const data = await response.json();
-    if (!response.ok) throw new Error(data.message ?? "Could not load lobby.");
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 410) {
+        throw new TerminalLobbyError(response.status, data.message ?? "Lobby unavailable.");
+      }
+      throw new Error(data.message ?? "Could not load lobby.");
+    }
     return data as PublicLobbyState;
   }, [code, token]);
 
   const rememberState = useCallback((nextState: PublicLobbyState) => {
     stateVersionRef.current = nextState.stateVersion;
     stateTokenRef.current = token ?? null;
+    lobbyStatusRef.current = nextState.status;
     setState(nextState);
   }, [token]);
 
@@ -67,10 +93,40 @@ export function LobbyApp({ code }: { code: string }) {
   }, [fetchLobbyState, rememberState]);
 
   useEffect(() => {
+    if (!tokenReady) return;
     let stopped = false;
     let inFlight = false;
+    let timer: number | null = null;
+    terminalRef.current = false;
+
+    function clearTimer() {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    }
+
+    function nextDelay() {
+      return lobbyStatusRef.current === "results" ? RESULTS_POLL_MS : ACTIVE_POLL_MS;
+    }
+
+    function scheduleNext() {
+      clearTimer();
+      if (stopped || terminalRef.current || document.hidden) return;
+      if (Date.now() - lastInputAtRef.current >= IDLE_PAUSE_MS) {
+        setPollPaused(true);
+        return;
+      }
+      timer = window.setTimeout(tick, nextDelay());
+    }
+
     async function tick() {
-      if (inFlight) return;
+      clearTimer();
+      if (stopped || inFlight || terminalRef.current || document.hidden) return;
+      if (Date.now() - lastInputAtRef.current >= IDLE_PAUSE_MS) {
+        setPollPaused(true);
+        return;
+      }
       inFlight = true;
       try {
         const sinceVersion = stateTokenRef.current === (token ?? null) ? stateVersionRef.current : null;
@@ -78,20 +134,52 @@ export function LobbyApp({ code }: { code: string }) {
         if (!stopped) {
           if (nextState) rememberState(nextState);
           setError("");
+          setPollPaused(false);
         }
       } catch (err) {
-        if (!stopped) setError(err instanceof Error ? err.message : "Could not load lobby.");
+        if (!stopped) {
+          if (err instanceof TerminalLobbyError) terminalRef.current = true;
+          setError(err instanceof Error ? err.message : "Could not load lobby.");
+        }
       } finally {
         inFlight = false;
+        scheduleNext();
       }
     }
-    tick();
-    const interval = window.setInterval(tick, 850);
+
+    function wake() {
+      const wasIdle = Date.now() - lastInputAtRef.current >= IDLE_PAUSE_MS;
+      lastInputAtRef.current = Date.now();
+      if (wasIdle && !document.hidden && !terminalRef.current) {
+        setPollPaused(false);
+        void tick();
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden) {
+        clearTimer();
+      } else if (!terminalRef.current) {
+        lastInputAtRef.current = Date.now();
+        setPollPaused(false);
+        void tick();
+      }
+    }
+
+    const inputEvents: (keyof WindowEventMap)[] = ["pointerdown", "keydown", "touchstart", "focus"];
+    for (const eventName of inputEvents) window.addEventListener(eventName, wake, { passive: true });
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    lastInputAtRef.current = Date.now();
+    void tick();
+
     return () => {
       stopped = true;
-      window.clearInterval(interval);
+      clearTimer();
+      for (const eventName of inputEvents) window.removeEventListener(eventName, wake);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [fetchLobbyState, rememberState, token]);
+  }, [fetchLobbyState, rememberState, token, tokenReady]);
 
   const viewerRun = useMemo(() => {
     const match = state?.activeMatch;
@@ -177,17 +265,20 @@ export function LobbyApp({ code }: { code: string }) {
     setLastTiannaPick(null);
   }, [activeMatch?.id, state?.tiannaMode]);
 
-  async function join() {
+  async function join(event?: FormEvent) {
+    event?.preventDefault();
+    const cleanName = name.trim() || "Friend";
     setBusy(true);
     setError("");
     try {
       const response = await fetch(`/api/lobbies/${code}/join`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name: cleanName }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.message ?? "Could not join lobby.");
+      localStorage.setItem("better82:playerName", cleanName);
       localStorage.setItem(tokenKey(data.code), data.token);
       setToken(data.token);
     } catch (err) {
@@ -255,21 +346,29 @@ export function LobbyApp({ code }: { code: string }) {
         {showDraftLayout ? (
           <>
             <div className="stack draft-controls">
-              {error ? <div className="error">{error}</div> : null}
+              {error ? <div className="error" role="alert">{error}</div> : null}
+              {pollPaused ? (
+                <div className="notice notice-row">
+                  <span>Live sync paused while idle.</span>
+                  <button className="btn" type="button" onClick={() => { setPollPaused(false); void load(); }}>
+                    Resume
+                  </button>
+                </div>
+              ) : null}
               {capStatusPanel}
               {spinPanel}
               {tiannaDraftLayout ? inlineLineup : null}
-              {state ? <Opponents state={state} /> : null}
             </div>
             <div className="draft-board">{boardPanel}</div>
+            {state ? <div className="draft-opponents"><Opponents state={state} /></div> : null}
           </>
         ) : (
           <div className="stack">
-            {error ? <div className="error">{error}</div> : null}
+            {error ? <div className="error" role="alert">{error}</div> : null}
             {!token ? (
               <JoinPanel code={code} name={name} setName={setName} busy={busy} onJoin={join} />
             ) : state?.status === "lobby" ? (
-              <LobbySetup state={state} busy={busy} isHost={isHost} onAction={action} />
+              <LobbySetup state={state} busy={busy} isHost={isHost} copied={copied} onCopyInvite={copyInvite} onAction={action} />
             ) : (
               <>
                 {capStatusPanel}
@@ -325,43 +424,65 @@ export function LobbyApp({ code }: { code: string }) {
   );
 }
 
-function JoinPanel({ code, name, setName, busy, onJoin }: { code: string; name: string; setName: (value: string) => void; busy: boolean; onJoin: () => void }) {
+function JoinPanel({ code, name, setName, busy, onJoin }: { code: string; name: string; setName: (value: string) => void; busy: boolean; onJoin: (event?: FormEvent) => void }) {
   return (
-    <section className="panel panel-pad stack">
+    <form className="panel panel-pad stack" onSubmit={onJoin}>
       <div>
         <p className="section-title">Join lobby {code}</p>
-        <p className="small-copy">Pick a name to claim your player slot. Refreshes will reconnect from this browser.</p>
+        <p className="small-copy">Enter your name to claim a seat.</p>
       </div>
       <div className="setup-row">
         <label className="field">
           <span>Your name</span>
-          <input className="input" value={name} maxLength={32} onChange={(event) => setName(event.target.value)} />
+          <input className="input" value={name} maxLength={32} autoComplete="nickname" onChange={(event) => setName(event.target.value)} />
         </label>
-        <button className="btn primary" type="button" disabled={busy} onClick={onJoin}>
-          Join
+        <button className="btn primary" type="submit" disabled={busy}>
+          Join Lobby
         </button>
       </div>
-    </section>
+    </form>
   );
 }
 
-function LobbySetup({ state, busy, isHost, onAction }: { state: PublicLobbyState; busy: boolean; isHost: boolean; onAction: (action: ActionName, payload?: Record<string, unknown>) => void }) {
+function LobbySetup({
+  state,
+  busy,
+  isHost,
+  copied,
+  onCopyInvite,
+  onAction,
+}: {
+  state: PublicLobbyState;
+  busy: boolean;
+  isHost: boolean;
+  copied: boolean;
+  onCopyInvite: () => void;
+  onAction: (action: ActionName, payload?: Record<string, unknown>) => void;
+}) {
   return (
     <section className="panel panel-pad stack">
-      <div>
-        <p className="section-title">Lobby {state.code}</p>
-        <p className="small-copy">{state.players.length} players joined. Hard Cap is the default, Soft Cap applies a deterministic overspend penalty.</p>
+      <div className="lobby-setup-head">
+        <div>
+          <p className="section-title">Lobby {state.code}</p>
+          <p className="small-copy">
+            {state.players.length === 1 ? "1 player joined. Invite a friend to start." : `${state.players.length} players ready.`}
+          </p>
+        </div>
+        <button className="btn" type="button" onClick={onCopyInvite}>
+          {copied ? <Check size={16} /> : <Copy size={16} />}
+          {copied ? "Copied" : "Invite Link"}
+        </button>
       </div>
       <div className="mode-grid">
         <button className={`mode-card ${state.mode === "parallel" ? "active" : ""}`} type="button" disabled={!isHost || busy} onClick={() => onAction("settings", { mode: "parallel" })}>
           <Trophy size={22} />
           <p className="mode-title">Parallel Cap Race</p>
-          <p className="mode-copy">Independent runs, live opponent progress, winner counts, and tied-player tiebreakers.</p>
+          <p className="mode-copy">Draft your own 5-man squad at your own pace. Best 82-game record wins.</p>
         </button>
         <button className={`mode-card ${state.mode === "snake" ? "active" : ""}`} type="button" disabled={!isHost || busy} onClick={() => onAction("settings", { mode: "snake" })}>
           <Swords size={22} />
           <p className="mode-title">Shared Snake Draft</p>
-          <p className="mode-copy">Shared pool, strict snake order, current drafter authority, and live lineups.</p>
+          <p className="mode-copy">One shared pool, snake turn order. No duplicate players.</p>
         </button>
       </div>
       <div className="segmented">
@@ -392,26 +513,26 @@ function LobbySetup({ state, busy, isHost, onAction }: { state: PublicLobbyState
       </div>
       <button className="btn primary" type="button" disabled={!isHost || busy || state.players.length < 2} onClick={() => onAction("start")}>
         <Play size={17} />
-        Start Match
+        {state.players.length < 2 ? "Waiting for 2nd Player" : "Start Match"}
       </button>
     </section>
   );
 }
 
 function CapStatus({ state, run }: { state: PublicLobbyState | null; run: PublicRun | null }) {
+  const isSoft = state?.capType === "soft";
   return (
-    <section className="panel panel-pad">
-      <div className="setup-row">
+    <section className="panel panel-pad cap-status-panel">
+      <div className="cap-status-row">
         <div>
           <p className="section-title">Cap Mode</p>
           <p className="eyebrow">
-            ${run?.budgetLeft ?? state?.capAmount ?? HARD_CAP_AMOUNT} left · ${run?.capSpent ?? 0} spent · ${state?.capAmount ?? HARD_CAP_AMOUNT} {state?.capType ?? "hard"} cap
+            ${run?.budgetLeft ?? state?.capAmount ?? HARD_CAP_AMOUNT} left · ${run?.capSpent ?? 0} spent · ${state?.capAmount ?? HARD_CAP_AMOUNT} {isSoft ? "soft" : "hard"} cap
           </p>
         </div>
-        <div className="segmented">
-          <span className={`btn ${state?.capType === "hard" ? "green" : ""}`}>Hard</span>
-          <span className={`btn ${state?.capType === "soft" ? "blue" : ""}`}>Soft</span>
-        </div>
+        <span className={`cap-pill ${isSoft ? "blue" : "green"}`}>
+          {isSoft ? "Soft Cap" : "Hard Cap"}
+        </span>
       </div>
     </section>
   );
@@ -490,6 +611,7 @@ function BoardPanel({
   onPick: (position: Position) => void;
 }) {
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [position, setPosition] = useState<Position | "All">("All");
   const [sort, setSort] = useState<SortKey>("PPG");
   const [affordableOnly, setAffordableOnly] = useState(false);
@@ -497,7 +619,7 @@ function BoardPanel({
   const ownFinal = viewerRun?.finalResult;
   const poolCount = match?.candidates.length ?? 0;
   const candidates = useMemo(() => {
-    const needle = query.trim().toLowerCase();
+    const needle = deferredQuery.trim().toLowerCase();
     const filtered = (match?.candidates ?? []).filter((candidate) => {
       const matchesQuery = !needle || candidate.player.toLowerCase().includes(needle) || candidate.positions.join(" ").toLowerCase().includes(needle);
       const matchesPosition = position === "All" || candidate.positions.includes(position);
@@ -518,7 +640,7 @@ function BoardPanel({
       return value(b) - value(a);
     };
     return [...filtered].sort((a, b) => compare(a, b) || a.player.localeCompare(b.player));
-  }, [affordableOnly, match?.candidates, position, query, sort]);
+  }, [affordableOnly, deferredQuery, match?.candidates, position, sort]);
 
   if (ownFinal && (state?.status === "results" || match?.status === "complete")) {
     return <ResultPanel run={viewerRun} />;
@@ -593,13 +715,15 @@ function BoardPanel({
             </div>
           )}
           {selected ? (
-            <div className="notice">
-              Choose {selected.openPositions.join(" / ")} on the court or mobile lineup strip to draft {selected.player}.
-              {selected.openPositions.map((slot) => (
-                <button className="btn primary" type="button" key={slot} disabled={busy || !canAct} onClick={() => onPick(slot)}>
-                  {slot}
-                </button>
-              ))}
+            <div className="notice notice-row">
+              <span>Place {selected.player}:</span>
+              <div className="notice-actions">
+                {selected.openPositions.map((slot) => (
+                  <button className="btn primary" type="button" key={slot} disabled={busy || !canAct} onClick={() => onPick(slot)}>
+                    {slot}
+                  </button>
+                ))}
+              </div>
             </div>
           ) : null}
         </>
@@ -622,7 +746,7 @@ function BoardPanel({
   );
 }
 
-function CandidateCard({ candidate, active, disabled, onSelect }: { candidate: Candidate; active: boolean; disabled: boolean; onSelect: () => void }) {
+const CandidateCard = memo(function CandidateCard({ candidate, active, disabled, onSelect }: { candidate: Candidate; active: boolean; disabled: boolean; onSelect: () => void }) {
   return (
     <button className={`candidate-button ${active ? "active" : ""}`} type="button" disabled={disabled} onClick={onSelect} data-testid="player-card" data-player-id={candidate.id}>
       <div>
@@ -640,7 +764,7 @@ function CandidateCard({ candidate, active, disabled, onSelect }: { candidate: C
       <Stats player={candidate} />
     </button>
   );
-}
+});
 
 function Stats({ player }: { player: Candidate | LineupSlot }) {
   return (

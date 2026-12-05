@@ -1,10 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Copy, LogIn, Plus, Shuffle, Trophy } from "lucide-react";
+import { LogIn, Play, Plus, Shuffle, Trophy } from "lucide-react";
 import { HARD_CAP_AMOUNT, SOFT_CAP_AMOUNT } from "@/lib/rules";
 import type { CapType, LobbyMode } from "@/lib/types";
+
+const NAME_STORAGE_KEY = "better82:playerName";
 
 function tokenKey(code: string) {
   return `better82:${code.toUpperCase()}:token`;
@@ -21,17 +23,28 @@ export function HomeApp() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  async function create() {
+  useEffect(() => {
+    const savedName = localStorage.getItem(NAME_STORAGE_KEY)?.trim();
+    if (savedName) {
+      setName(savedName);
+      setJoinName(savedName);
+    }
+  }, []);
+
+  async function create(event?: FormEvent) {
+    event?.preventDefault();
+    const cleanName = name.trim() || "Player 1";
     setBusy(true);
     setError("");
     try {
       const response = await fetch("/api/lobbies", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name, mode, capType, rerollsEnabled }),
+        body: JSON.stringify({ name: cleanName, mode, capType, rerollsEnabled }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.message ?? "Could not create lobby.");
+      localStorage.setItem(NAME_STORAGE_KEY, cleanName);
       localStorage.setItem(tokenKey(data.code), data.token);
       router.push(`/lobby/${data.code}`);
     } catch (err) {
@@ -41,19 +54,22 @@ export function HomeApp() {
     }
   }
 
-  async function join() {
+  async function join(event?: FormEvent) {
+    event?.preventDefault();
     const code = joinCode.trim().toUpperCase();
     if (!code) return;
+    const cleanName = joinName.trim() || "Friend";
     setBusy(true);
     setError("");
     try {
       const response = await fetch(`/api/lobbies/${code}/join`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: joinName }),
+        body: JSON.stringify({ name: cleanName }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.message ?? "Could not join lobby.");
+      localStorage.setItem(NAME_STORAGE_KEY, cleanName);
       localStorage.setItem(tokenKey(data.code), data.token);
       router.push(`/lobby/${data.code}`);
     } catch (err) {
@@ -65,80 +81,81 @@ export function HomeApp() {
 
   return (
     <main className="shell">
-      <Header subtitle="Friends-only multiplayer Cap Mode" />
+      <Header subtitle="Multiplayer Cap Mode" />
       <section className="page-grid">
-        <div className="panel chalk panel-pad">
-          <p className="section-title">Create or join a lobby</p>
-          <p className="small-copy">
-            Hard Cap starts at ${HARD_CAP_AMOUNT}; Soft Cap uses ${SOFT_CAP_AMOUNT} with deterministic overspend penalties.
-          </p>
-        </div>
-
-        {error ? <div className="error">{error}</div> : null}
+        {error ? <div className="error" role="alert">{error}</div> : null}
 
         <div className="mode-grid">
           <button className={`mode-card ${mode === "parallel" ? "active" : ""}`} type="button" onClick={() => setMode("parallel")}>
             <Trophy size={22} />
             <p className="mode-title">Parallel Cap Race</p>
-            <p className="mode-copy">Everyone builds an independent Cap Mode lineup. Best projected record wins, ties trigger tiebreakers.</p>
+            <p className="mode-copy">Draft your own 5-man squad at your own pace. Best 82-game record wins.</p>
           </button>
           <button className={`mode-card ${mode === "snake" ? "active" : ""}`} type="button" onClick={() => setMode("snake")}>
             <Shuffle size={22} />
             <p className="mode-title">Shared Snake Draft</p>
-            <p className="mode-copy">One shared draft board, snake order, one current drafter, and live lineups for everyone.</p>
+            <p className="mode-copy">One shared pool, snake turn order. No duplicate players.</p>
           </button>
         </div>
 
-        <section className="panel panel-pad stack home-create">
+        <form className="panel panel-pad stack home-create" onSubmit={create}>
+          <p className="section-title">Host a lobby</p>
           <div className="setup-row">
             <label className="field">
               <span>Your name</span>
-              <input className="input" value={name} maxLength={32} onChange={(event) => setName(event.target.value)} />
+              <input className="input" value={name} maxLength={32} autoComplete="nickname" onChange={(event) => setName(event.target.value)} />
             </label>
-            <button className="btn primary" type="button" disabled={busy} onClick={create}>
+            <button className="btn primary" type="submit" disabled={busy}>
               <Plus size={17} />
               Create Lobby
             </button>
           </div>
 
           <div className="segmented">
-            <button className={`btn ${capType === "hard" ? "green" : ""}`} type="button" onClick={() => setCapType("hard")}>
+            <button className={`btn ${capType === "hard" ? "green" : ""}`} type="button" aria-pressed={capType === "hard"} onClick={() => setCapType("hard")}>
               Hard ${HARD_CAP_AMOUNT}
             </button>
-            <button className={`btn ${capType === "soft" ? "blue" : ""}`} type="button" onClick={() => setCapType("soft")}>
+            <button className={`btn ${capType === "soft" ? "blue" : ""}`} type="button" aria-pressed={capType === "soft"} onClick={() => setCapType("soft")}>
               Soft ${SOFT_CAP_AMOUNT}
             </button>
           </div>
 
-          <label className="field">
-            <span>Draft rerolls</span>
-            <select className="select" value={rerollsEnabled ? "on" : "off"} onChange={(event) => setRerollsEnabled(event.target.value === "on")}>
-              <option value="on">Enabled before start</option>
-              <option value="off">Disabled before start</option>
-            </select>
-          </label>
-        </section>
+          <button className="btn" type="button" aria-pressed={rerollsEnabled} onClick={() => setRerollsEnabled((current) => !current)}>
+            <Shuffle size={16} />
+            Rerolls {rerollsEnabled ? "on" : "off"}
+          </button>
+        </form>
 
-        <section className="panel panel-pad stack home-join">
-          <div className="setup-row">
+        <form className="panel panel-pad stack home-join" onSubmit={join}>
+          <p className="section-title">Join with code</p>
+          <div className="join-fields">
             <label className="field">
               <span>Lobby code</span>
-              <input className="input" value={joinCode} maxLength={8} onChange={(event) => setJoinCode(event.target.value.toUpperCase())} placeholder="ABCDE" />
+              <input
+                className="input code-input"
+                value={joinCode}
+                maxLength={8}
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
+                onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
+                placeholder="ABCDE"
+              />
             </label>
             <label className="field">
               <span>Your name</span>
-              <input className="input" value={joinName} maxLength={32} onChange={(event) => setJoinName(event.target.value)} />
+              <input className="input" value={joinName} maxLength={32} autoComplete="nickname" onChange={(event) => setJoinName(event.target.value)} />
             </label>
-            <button className="btn" type="button" disabled={busy || !joinCode.trim()} onClick={join}>
-              <LogIn size={17} />
-              Join
-            </button>
           </div>
-        </section>
+          <button className="btn primary" type="submit" disabled={busy || !joinCode.trim()}>
+            <LogIn size={17} />
+            Join Lobby
+          </button>
+        </form>
 
         <a className="btn" href="/cap">
-          <Copy size={17} />
-          Open single-player /cap
+          <Play size={16} />
+          Play Solo Cap Mode
         </a>
       </section>
     </main>
@@ -150,7 +167,7 @@ export function Header({ subtitle, right }: { subtitle: string; right?: React.Re
     <header className="topbar">
       <div className="topbar-inner">
         <a className="brand" href="/">
-          <img src="/brand/better-82-logo.webp" className="brand-logo" alt="" aria-hidden="true" />
+          <img src="/brand/better-82-logo.webp" className="brand-logo" width={42} height={42} alt="" aria-hidden="true" />
           <div>
             <p className="brand-title">Better 82-0</p>
             <p className="brand-subtitle">{subtitle}</p>

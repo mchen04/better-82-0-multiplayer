@@ -50,7 +50,7 @@ async function buildCandidates(client: DbClient, lobby: LobbyRow, match: MatchRo
     `SELECT player_id, player_name, team, era, positions, cost, data
      FROM player_seasons
      WHERE team = $1 AND era = $2 AND NOT (player_id = ANY($3::text[]))
-     ORDER BY (data->>'overall')::numeric DESC, player_name ASC`,
+     ORDER BY overall DESC, player_name ASC`,
     [spin.team, spin.era, excluded],
   );
   return result.rows.map((row) => {
