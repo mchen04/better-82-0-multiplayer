@@ -70,7 +70,7 @@ export type PlayerSeasonRow = {
   data: PlayerSeason;
 };
 
-const LOBBY_COLUMNS = `
+export const LOBBY_COLUMNS = `
   id,
   code,
   mode,

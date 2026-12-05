@@ -1,14 +1,14 @@
 import type { PoolClient } from "pg";
 import { z } from "zod";
-import { type DbClient, withReadTransaction, withTransaction } from "./db";
+import { type DbClient, ensureDatabaseReady, getPool, withReadTransaction, withTransaction } from "./db";
 import { AppError } from "./errors";
-import { getLocalPlayer } from "./game-data";
 import { cleanupExpiredLobbies, closeLobbyIfExpired, lobbyExpiredError } from "./lobby-lifecycle";
 import { expirationSql, shouldCloseLobby } from "./lobby-policy";
 import {
   getActiveLobbyPlayers,
   getLobbyByCode,
   getPlayerSeason,
+  LOBBY_COLUMNS,
   lockLobbyByCode,
   lockMatchById,
   lockRunsForMatch,
@@ -59,7 +59,6 @@ export { cleanupExpiredLobbies };
 
 export async function createLobby(input: unknown) {
   const parsed = CreateLobbySchema.parse(input);
-  await cleanupExpiredLobbies();
   return withTransaction(async (client) => {
     const code = await createUniqueCode(client);
     const lobbyId = id();
@@ -67,20 +66,35 @@ export async function createLobby(input: unknown) {
     const token = secretToken();
 
     await client.query(
-      `INSERT INTO lobbies(id, code, mode, cap_type, cap_amount, status, rerolls_enabled, tianna_mode, host_player_id)
-       VALUES ($1, $2, $3, $4, $5, 'lobby', $6, $7, $8)`,
-      [lobbyId, code, parsed.mode, parsed.capType, capAmountFor(parsed.capType), parsed.rerollsEnabled, parsed.tiannaMode, playerId],
+      `WITH inserted_lobby AS (
+         INSERT INTO lobbies(id, code, mode, cap_type, cap_amount, status, rerolls_enabled, tianna_mode, host_player_id, state_version)
+         VALUES ($1, $2, $3, $4, $5, 'lobby', $6, $7, $8, 1)
+       ),
+       inserted_player AS (
+         INSERT INTO lobby_players(id, lobby_id, name, token)
+         VALUES ($8, $1, $9, $10)
+       ),
+       inserted_standing AS (
+         INSERT INTO standings(lobby_id, player_id)
+         VALUES ($1, $8)
+       )
+       INSERT INTO events(id, lobby_id, match_id, player_id, type, payload)
+       VALUES ($11, $1, null, $8, 'lobby.created', $12::jsonb)`,
+      [
+        lobbyId,
+        code,
+        parsed.mode,
+        parsed.capType,
+        capAmountFor(parsed.capType),
+        parsed.rerollsEnabled,
+        parsed.tiannaMode,
+        playerId,
+        parsed.name,
+        token,
+        id(),
+        JSON.stringify({ mode: parsed.mode, capType: parsed.capType, tiannaMode: parsed.tiannaMode }),
+      ],
     );
-    await client.query(
-      `INSERT INTO lobby_players(id, lobby_id, name, token) VALUES ($1, $2, $3, $4)`,
-      [playerId, lobbyId, parsed.name, token],
-    );
-    await client.query(
-      `INSERT INTO standings(lobby_id, player_id) VALUES ($1, $2)`,
-      [lobbyId, playerId],
-    );
-    await recordEvent(client, lobbyId, null, playerId, "lobby.created", { mode: parsed.mode, capType: parsed.capType, tiannaMode: parsed.tiannaMode });
-    await bumpLobbyVersion(client, lobbyId);
 
     return { code, token, playerId };
   });
@@ -96,15 +110,27 @@ export async function joinLobby(code: string, input: unknown) {
     const playerId = id();
     const token = secretToken();
     await client.query(
-      `INSERT INTO lobby_players(id, lobby_id, name, token) VALUES ($1, $2, $3, $4)`,
-      [playerId, lobby.id, parsed.name, token],
+      `WITH inserted_player AS (
+         INSERT INTO lobby_players(id, lobby_id, name, token)
+         VALUES ($1, $2, $3, $4)
+       ),
+       inserted_standing AS (
+         INSERT INTO standings(lobby_id, player_id)
+         VALUES ($2, $1)
+       ),
+       inserted_event AS (
+         INSERT INTO events(id, lobby_id, match_id, player_id, type, payload)
+         VALUES ($5, $2, null, $1, 'player.joined', $6::jsonb)
+       )
+       UPDATE lobbies
+       SET state_version = state_version + 1,
+           updated_at = now(),
+           last_activity_at = now(),
+           expires_at = ${expirationSql("now()")}
+       WHERE id = $2
+         AND status <> 'closed'`,
+      [playerId, lobby.id, parsed.name, token, id(), JSON.stringify({ name: parsed.name })],
     );
-    await client.query(
-      `INSERT INTO standings(lobby_id, player_id) VALUES ($1, $2)`,
-      [lobby.id, playerId],
-    );
-    await recordEvent(client, lobby.id, null, playerId, "player.joined", { name: parsed.name });
-    await bumpLobbyVersion(client, lobby.id);
     return { code: lobby.code, token, playerId };
   });
   if (!joined) throw lobbyExpiredError();
@@ -116,6 +142,16 @@ type LobbyStateResult =
   | { changed: false };
 
 export async function getLobbyStateIfChanged(code: string, token?: string | null, sinceVersion?: number): Promise<LobbyStateResult> {
+  if (typeof sinceVersion === "number") {
+    await ensureDatabaseReady();
+    const lobby = await getLobbyByCode(getPool(), code);
+    if (lobby.status === "closed" || shouldCloseLobby(lobby)) {
+      await closeExpiredLobbyByCode(code);
+      throw lobbyExpiredError();
+    }
+    if (lobby.state_version === sinceVersion) return { changed: false };
+  }
+
   const result = await withReadTransaction(async (client) => {
     const lobby = await getLobbyByCode(client, code);
     if (lobby.status === "closed" || shouldCloseLobby(lobby)) return null;
@@ -136,28 +172,41 @@ export async function getLobbyState(code: string, token?: string | null): Promis
 }
 
 async function buildLobbyState(client: DbClient, lobby: LobbyRow, token?: string | null): Promise<PublicLobbyState> {
-  const playersResult = await getActiveLobbyPlayers(client, lobby.id);
-  const viewer = token ? playersResult.rows.find((player) => player.token === token) ?? null : null;
-  const activeMatch = lobby.active_match_id ? await buildPublicMatch(client, lobby, lobby.active_match_id, viewer?.id ?? null) : null;
-  const standings = await client.query<{
-    player_id: string;
-    wins: number;
-    losses: number;
-    ties: number;
-    total_matches: number;
-  }>(
-    `SELECT player_id, wins, losses, ties, total_matches FROM standings WHERE lobby_id = $1 ORDER BY wins DESC, ties DESC, updated_at ASC`,
-    [lobby.id],
-  );
-  const events = await client.query<{
+  const playersWithStandings = await client.query<{
     id: string;
-    player_id: string | null;
-    type: string;
-    created_at: Date;
+    name: string;
+    token: string;
+    joined_at: Date;
+    wins: number | null;
+    losses: number | null;
+    ties: number | null;
+    total_matches: number | null;
+    standing_updated_at: Date | null;
   }>(
-    `SELECT id, player_id, type, created_at FROM events WHERE lobby_id = $1 ORDER BY created_at DESC LIMIT 30`,
+    `SELECT p.id, p.name, p.token, p.joined_at,
+            s.wins, s.losses, s.ties, s.total_matches, s.updated_at AS standing_updated_at
+     FROM lobby_players p
+     LEFT JOIN standings s ON s.lobby_id = p.lobby_id AND s.player_id = p.id
+     WHERE p.lobby_id = $1 AND p.active = true
+     ORDER BY p.joined_at ASC`,
     [lobby.id],
   );
+  const viewer = token ? playersWithStandings.rows.find((player) => player.token === token) ?? null : null;
+  const activeMatch = lobby.active_match_id ? await buildPublicMatch(client, lobby, lobby.active_match_id, viewer?.id ?? null) : null;
+  const standings = playersWithStandings.rows
+    .filter((row) => row.total_matches !== null)
+    .sort((a, b) =>
+      Number(b.wins ?? 0) - Number(a.wins ?? 0) ||
+      Number(b.ties ?? 0) - Number(a.ties ?? 0) ||
+      (a.standing_updated_at?.getTime() ?? 0) - (b.standing_updated_at?.getTime() ?? 0),
+    )
+    .map((row) => ({
+      playerId: row.id,
+      wins: Number(row.wins ?? 0),
+      losses: Number(row.losses ?? 0),
+      ties: Number(row.ties ?? 0),
+      totalMatches: Number(row.total_matches ?? 0),
+    }));
 
   return {
     code: lobby.code,
@@ -172,34 +221,23 @@ async function buildLobbyState(client: DbClient, lobby: LobbyRow, token?: string
     expiresAt: lobby.expires_at.toISOString(),
     hostPlayerId: lobby.host_player_id,
     viewerPlayerId: viewer?.id ?? null,
-    players: playersResult.rows.map((player) => ({
+    players: playersWithStandings.rows.map((player) => ({
       id: player.id,
       name: player.name,
       joinedAt: player.joined_at.toISOString(),
       isYou: player.id === viewer?.id,
     })),
     activeMatch,
-    standings: standings.rows.map((row) => ({
-      playerId: row.player_id,
-      wins: Number(row.wins),
-      losses: Number(row.losses),
-      ties: Number(row.ties),
-      totalMatches: Number(row.total_matches),
-    })),
-    events: events.rows.map((event) => ({
-      id: event.id,
-      playerId: event.player_id,
-      type: event.type,
-      createdAt: event.created_at.toISOString(),
-    })),
+    standings,
+    events: [],
   };
 }
 
 export async function applyLobbyAction(code: string, input: unknown) {
   const parsed = ActionSchema.parse(input);
-  const applied = await withTransaction(async (client) => {
+  const state = await withTransaction(async (client) => {
     const lobby = await lockUsableLobbyByCode(client, code);
-    if (!lobby) return false;
+    if (!lobby) return null;
     if (typeof parsed.expectedVersion === "number" && parsed.expectedVersion !== lobby.state_version) {
       throw new AppError(409, "stale_state", "This action was based on stale lobby state. Refresh and try again.");
     }
@@ -213,17 +251,18 @@ export async function applyLobbyAction(code: string, input: unknown) {
       await startNextMatch(client, lobby, actor);
     } else {
       const match = await requireActiveMatch(client, lobby);
-      if (match.mode === "parallel") await applyParallelAction(client, lobby, match, actor, parsed);
-      else await applySnakeAction(client, lobby, match, actor, parsed);
-      await maybeCompleteMatch(client, lobby, match.id);
+      let mayComplete = true;
+      if (match.mode === "parallel") mayComplete = await applyParallelAction(client, lobby, match, actor, parsed);
+      else mayComplete = await applySnakeAction(client, lobby, match, actor, parsed);
+      if (mayComplete) await maybeCompleteMatch(client, lobby, match.id);
     }
 
-    await bumpLobbyVersion(client, lobby.id);
-    return true;
+    const updatedLobby = await bumpLobbyVersion(client, lobby.id);
+    return buildLobbyState(client, updatedLobby, parsed.token);
   });
-  if (!applied) throw lobbyExpiredError();
+  if (!state) throw lobbyExpiredError();
 
-  return getLobbyState(code, parsed.token);
+  return state;
 }
 
 async function createUniqueCode(client: PoolClient) {
@@ -296,13 +335,14 @@ async function createMatch(client: PoolClient, lobby: LobbyRow, participantIds: 
     [matchId, lobby.id, lobby.mode, roundNo, players, currentTurn, tiebreakerOf ?? null],
   );
 
-  for (const playerId of players) {
-    await client.query(
-      `INSERT INTO runs(id, lobby_id, match_id, player_id, status, lineup)
-       VALUES ($1, $2, $3, $4, 'active', '{}')`,
-      [id(), lobby.id, matchId, playerId],
-    );
-  }
+  const runIds = players.map(() => id());
+  await client.query(
+    `INSERT INTO runs(id, lobby_id, match_id, player_id, status, lineup)
+     SELECT run_id, $1, $2, player_id, 'active', '{}'::jsonb
+     FROM unnest($3::uuid[], $4::uuid[]) WITH ORDINALITY AS t(run_id, player_id, ord)
+     ORDER BY ord`,
+    [lobby.id, matchId, runIds, players],
+  );
 
   await client.query(
     `UPDATE lobbies SET status = 'active', active_match_id = $2, updated_at = now() WHERE id = $1`,
@@ -312,47 +352,48 @@ async function createMatch(client: PoolClient, lobby: LobbyRow, participantIds: 
   if (lobby.mode === "snake") await advanceSnakeTurn(client, { ...lobby, active_match_id: matchId }, matchId);
 }
 
-async function applyParallelAction(client: PoolClient, lobby: LobbyRow, match: MatchRow, actor: LobbyPlayerRow, parsed: z.infer<typeof ActionSchema>) {
+async function applyParallelAction(client: PoolClient, lobby: LobbyRow, match: MatchRow, actor: LobbyPlayerRow, parsed: z.infer<typeof ActionSchema>): Promise<boolean> {
   const run = await requireRun(client, match.id, actor.id);
   if (run.status !== "active") throw new AppError(409, "run_not_active", "Your run is not active.");
   if (parsed.action === "move-pick") {
     const movedRun = await movePick(client, lobby, match, run, actor.id, parsed.fromPosition, parsed.position);
-    await autoLoseIfNoLegalPick(client, lobby, match, movedRun, false);
-    return;
+    return autoLoseIfNoLegalPick(client, lobby, match, movedRun, false);
   }
-
-  await autoLoseIfNoLegalPick(client, lobby, match, run, false);
-  const freshRun = await requireRun(client, match.id, actor.id);
-  if (freshRun.status !== "active") return;
 
   if (parsed.action === "spin") {
-    if (freshRun.current_spin) throw new AppError(409, "spin_already_active", "Pick from the current spin before spinning again.");
-    const spin = await chooseLegalSpin(client, lobby, match, freshRun, false);
-    await client.query(`UPDATE runs SET current_spin = $2, updated_at = now() WHERE id = $1`, [freshRun.id, JSON.stringify(spin)]);
+    if (run.current_spin) throw new AppError(409, "spin_already_active", "Pick from the current spin before spinning again.");
+    const options = await legalTeamEras(client, lobby, match, run, false);
+    if (options.length === 0) {
+      await loseRun(client, lobby, match.id, run.id, run.player_id, "No legal affordable pick remains.");
+      return true;
+    }
+    const spin = pickRandom(options);
+    await client.query(`UPDATE runs SET current_spin = $2, updated_at = now() WHERE id = $1`, [run.id, JSON.stringify(spin)]);
     await recordEvent(client, lobby.id, match.id, actor.id, "run.spin", spin);
-    return;
+    return false;
   }
 
+  if (await autoLoseIfNoLegalPick(client, lobby, match, run, false)) return true;
+
   if (parsed.action === "reroll-team" || parsed.action === "reroll-decade") {
-    await rerollRunSpin(client, lobby, match, freshRun, actor.id, parsed.action === "reroll-team" ? "team" : "decade", false);
-    return;
+    await rerollRunSpin(client, lobby, match, run, actor.id, parsed.action === "reroll-team" ? "team" : "decade", false);
+    return false;
   }
 
   if (parsed.action === "pick") {
-    await placePick(client, lobby, match, freshRun, actor.id, parsed.playerSeasonId, parsed.position, false);
-    return;
+    return placePick(client, lobby, match, run, actor.id, parsed.playerSeasonId, parsed.position, false);
   }
 
   throw new AppError(400, "invalid_action", "That action is not valid for Parallel Cap Race.");
 }
 
-async function applySnakeAction(client: PoolClient, lobby: LobbyRow, match: MatchRow, actor: LobbyPlayerRow, parsed: z.infer<typeof ActionSchema>) {
+async function applySnakeAction(client: PoolClient, lobby: LobbyRow, match: MatchRow, actor: LobbyPlayerRow, parsed: z.infer<typeof ActionSchema>): Promise<boolean> {
   const run = await requireRun(client, match.id, actor.id);
   if (run.status !== "active") throw new AppError(409, "run_not_active", "Your draft is not active.");
 
   if (parsed.action === "move-pick") {
     await movePick(client, lobby, match, run, actor.id, parsed.fromPosition, parsed.position);
-    return;
+    return false;
   }
 
   if (match.current_turn_player_id !== actor.id) throw new AppError(403, "not_your_turn", "Only the current drafter can act.");
@@ -363,18 +404,18 @@ async function applySnakeAction(client: PoolClient, lobby: LobbyRow, match: Matc
     const spin = await chooseLegalSpin(client, lobby, match, run, true);
     await client.query(`UPDATE matches SET current_spin = $2 WHERE id = $1`, [match.id, JSON.stringify(spin)]);
     await recordEvent(client, lobby.id, match.id, actor.id, "draft.spin", spin);
-    return;
+    return false;
   }
 
   if (parsed.action === "reroll-team" || parsed.action === "reroll-decade") {
     if (!lobby.rerolls_enabled) throw new AppError(409, "rerolls_disabled", "Rerolls are disabled for this draft.");
     await rerollRunSpin(client, lobby, match, run, actor.id, parsed.action === "reroll-team" ? "team" : "decade", true);
-    return;
+    return false;
   }
 
   if (parsed.action === "pick") {
     if (!currentSpin) throw new AppError(409, "spin_required", "Spin before picking.");
-    await placePick(client, lobby, match, { ...run, current_spin: currentSpin }, actor.id, parsed.playerSeasonId, parsed.position, true);
+    const runEnded = await placePick(client, lobby, match, { ...run, current_spin: currentSpin }, actor.id, parsed.playerSeasonId, parsed.position, true);
     const nextPickIndex = match.current_pick_index + 1;
     await client.query(
       `UPDATE matches
@@ -383,8 +424,8 @@ async function applySnakeAction(client: PoolClient, lobby: LobbyRow, match: Matc
        WHERE id = $1`,
       [match.id, nextPickIndex, snakePickStartsCycle(match.participant_ids, nextPickIndex)],
     );
-    await advanceSnakeTurn(client, lobby, match.id);
-    return;
+    const allDone = await advanceSnakeTurn(client, lobby, match.id);
+    return runEnded || allDone;
   }
 
   throw new AppError(400, "invalid_action", "That action is not valid for Shared Snake Draft.");
@@ -411,21 +452,22 @@ async function rerollRunSpin(client: PoolClient, lobby: LobbyRow, match: MatchRo
   if (options.length === 0) throw new AppError(409, "no_reroll_options", "No legal reroll option is available.");
 
   const spin = pickRandom(options);
+  const rerollColumn = part === "team" ? "team_reroll_used" : "decade_reroll_used";
   if (shared) {
     await client.query(
       `UPDATE matches SET current_spin = $2 WHERE id = $1`,
       [match.id, JSON.stringify(spin)],
     );
+    await client.query(
+      `UPDATE runs SET ${rerollColumn} = true, updated_at = now() WHERE id = $1`,
+      [run.id],
+    );
   } else {
     await client.query(
-      `UPDATE runs SET current_spin = $2, updated_at = now() WHERE id = $1`,
+      `UPDATE runs SET current_spin = $2, ${rerollColumn} = true, updated_at = now() WHERE id = $1`,
       [run.id, JSON.stringify(spin)],
     );
   }
-  await client.query(
-    `UPDATE runs SET ${part === "team" ? "team_reroll_used" : "decade_reroll_used"} = true, updated_at = now() WHERE id = $1`,
-    [run.id],
-  );
   await recordEvent(client, lobby.id, match.id, playerId, `run.reroll_${part}`, spin);
 }
 
@@ -459,38 +501,47 @@ async function placePick(
 
   const lineup = { ...run.lineup, [position]: toLineupSlot(position, player.data, player.cost) };
   const capSpent = run.cap_spent + player.cost;
-  const pickCount = await client.query<{ next_pick: number }>(
-    `SELECT coalesce(max(pick_number), 0) + 1 AS next_pick FROM picks WHERE match_id = $1`,
-    [match.id],
-  );
-  const nextPick = Number(pickCount.rows[0]?.next_pick ?? 1);
 
   await client.query(
     `INSERT INTO picks(id, lobby_id, match_id, run_id, player_id, player_season_id, position, team, era, cost, pick_number)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-    [id(), lobby.id, match.id, run.id, playerId, player.player_id, position, player.team, player.era, player.cost, nextPick],
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, coalesce(max(pick_number), 0) + 1
+     FROM picks
+     WHERE match_id = $3`,
+    [id(), lobby.id, match.id, run.id, playerId, player.player_id, position, player.team, player.era, player.cost],
   );
 
   const playerLineup = POSITIONS.map((slot) => lineup[slot]).filter(Boolean);
+  let runEnded = false;
   if (playerLineup.length === 5) {
-    const localPlayers = playerLineup.map((slot) => getLocalPlayer(slot!.playerId)).filter(Boolean) as PlayerSeason[];
-    const finalResult = scoreLineup(localPlayers, lobby.cap_type, lobby.cap_amount, capSpent);
+    const scoredPlayers: PlayerSeason[] = playerLineup.map((slot) => ({
+      id: slot!.playerId,
+      player: slot!.player,
+      team: slot!.team,
+      era: slot!.era,
+      positions: slot!.positions,
+      overall: slot!.overall,
+      perGame: slot!.perGame,
+      ratings: slot!.ratings,
+    }));
+    const finalResult = scoreLineup(scoredPlayers, lobby.cap_type, lobby.cap_amount, capSpent);
     await client.query(
       `UPDATE runs SET status = 'finished', round = 5, cap_spent = $2, current_spin = null, lineup = $3::jsonb, final_result = $4::jsonb, updated_at = now()
        WHERE id = $1`,
       [run.id, capSpent, JSON.stringify(lineup), JSON.stringify(finalResult)],
     );
     await recordEvent(client, lobby.id, match.id, playerId, "run.finished", { result: finalResult });
+    runEnded = true;
   } else {
     await client.query(
       `UPDATE runs SET round = $2, cap_spent = $3, current_spin = null, lineup = $4::jsonb, updated_at = now()
        WHERE id = $1`,
       [run.id, playerLineup.length + 1, capSpent, JSON.stringify(lineup)],
     );
-    await autoLoseIfNoLegalPick(client, lobby, match, { ...run, lineup, cap_spent: capSpent, current_spin: null }, shared);
+    runEnded = await autoLoseIfNoLegalPick(client, lobby, match, { ...run, lineup, cap_spent: capSpent, current_spin: null }, shared);
   }
 
   await recordEvent(client, lobby.id, match.id, playerId, "pick.made", { player: player.player_name, position, cost: player.cost });
+  return runEnded;
 }
 
 async function movePick(
@@ -542,14 +593,16 @@ async function movePick(
   return { ...run, lineup };
 }
 
-async function autoLoseIfNoLegalPick(client: PoolClient, lobby: LobbyRow, match: MatchRow, run: RunRow, shared: boolean, sharedSelectedIds?: string[]) {
-  if (run.status !== "active") return;
-  if (slotCount(run.lineup) >= 5) return;
-  if (lobby.cap_type !== "hard") return;
+async function autoLoseIfNoLegalPick(client: PoolClient, lobby: LobbyRow, match: MatchRow, run: RunRow, shared: boolean, sharedSelectedIds?: string[]): Promise<boolean> {
+  if (run.status !== "active") return false;
+  if (slotCount(run.lineup) >= 5) return false;
+  if (lobby.cap_type !== "hard") return false;
   const options = await legalTeamEras(client, lobby, match, run, shared, sharedSelectedIds);
   if (options.length === 0) {
     await loseRun(client, lobby, match.id, run.id, run.player_id, "No legal affordable pick remains.");
+    return true;
   }
+  return false;
 }
 
 async function loseRun(client: PoolClient, lobby: LobbyRow, matchId: string, runId: string, playerId: string, reason: string) {
@@ -592,37 +645,44 @@ async function legalTeamEras(client: PoolClient, lobby: LobbyRow, match: MatchRo
   return result.rows;
 }
 
-async function advanceSnakeTurn(client: PoolClient, lobby: LobbyRow, matchId: string) {
+async function advanceSnakeTurn(client: PoolClient, lobby: LobbyRow, matchId: string): Promise<boolean> {
   let match = await lockMatchById(client, matchId);
-  if (!match || match.status !== "active" || match.mode !== "snake") return;
+  if (!match || match.status !== "active" || match.mode !== "snake") return false;
 
   for (let guard = 0; guard < match.participant_ids.length * 5 + 5; guard += 1) {
     const runs = await lockRunsForMatch(client, matchId);
     const sharedSelectedIds = await selectedIdsForMatch(client, match.id);
-    if (runs.every((run) => run.status !== "active")) return;
+    if (runs.every((run) => run.status !== "active")) return true;
 
     const nextPlayerId = playerForSnakePick(match.participant_ids, match.current_pick_index);
     const run = runs.find((candidate) => candidate.player_id === nextPlayerId);
     if (run && run.status === "active" && slotCount(run.lineup) < 5) {
-      await autoLoseIfNoLegalPick(client, lobby, match, run, true, sharedSelectedIds);
-      const updatedRun = await requireRun(client, matchId, nextPlayerId);
-      if (updatedRun.status === "active") {
-        const spin = match.current_spin && await hasLegalPickForSpin(client, lobby, match, updatedRun, match.current_spin, true, sharedSelectedIds)
-          ? match.current_spin
-          : await chooseLegalSnakeSpinForCycle(
-            client,
-            lobby,
-            match,
-            runs.map((candidate) => candidate.player_id === updatedRun.player_id ? updatedRun : candidate),
-            updatedRun,
-            sharedSelectedIds,
+      let currentOptions: Spin[] | undefined;
+      if (lobby.cap_type === "hard") {
+        currentOptions = await legalTeamEras(client, lobby, match, run, true, sharedSelectedIds);
+        if (currentOptions.length === 0) {
+          await loseRun(client, lobby, match.id, run.id, run.player_id, "No legal affordable pick remains.");
+          const nextPickIndex = match.current_pick_index + 1;
+          await client.query(
+            `UPDATE matches
+             SET current_pick_index = $2,
+                 current_spin = CASE WHEN $3 THEN null ELSE current_spin END
+             WHERE id = $1`,
+            [matchId, nextPickIndex, snakePickStartsCycle(match.participant_ids, nextPickIndex)],
           );
-        await client.query(
-          `UPDATE matches SET current_turn_player_id = $2, current_spin = $3::jsonb WHERE id = $1`,
-          [matchId, nextPlayerId, JSON.stringify(spin)],
-        );
-        return;
+          match = await lockMatchById(client, matchId);
+          if (!match) return false;
+          continue;
+        }
       }
+      const spin = match.current_spin && await hasLegalPickForSpin(client, lobby, match, run, match.current_spin, true, sharedSelectedIds)
+        ? match.current_spin
+        : await chooseLegalSnakeSpinForCycle(client, lobby, match, runs, run, sharedSelectedIds, currentOptions);
+      await client.query(
+        `UPDATE matches SET current_turn_player_id = $2, current_spin = $3::jsonb WHERE id = $1`,
+        [matchId, nextPlayerId, JSON.stringify(spin)],
+      );
+      return false;
     }
 
     const nextPickIndex = match.current_pick_index + 1;
@@ -634,11 +694,12 @@ async function advanceSnakeTurn(client: PoolClient, lobby: LobbyRow, matchId: st
       [matchId, nextPickIndex, snakePickStartsCycle(match.participant_ids, nextPickIndex)],
     );
     match = await lockMatchById(client, matchId);
-    if (!match) return;
+    if (!match) return false;
   }
+  return false;
 }
 
-async function chooseLegalSnakeSpinForCycle(client: PoolClient, lobby: LobbyRow, match: MatchRow, runs: RunRow[], currentRun: RunRow, sharedSelectedIds: string[]) {
+async function chooseLegalSnakeSpinForCycle(client: PoolClient, lobby: LobbyRow, match: MatchRow, runs: RunRow[], currentRun: RunRow, sharedSelectedIds: string[], currentRunOptions?: Spin[]) {
   let commonOptions: Map<string, Spin> | null = null;
   const remainingPlayerIds = remainingSnakeCyclePlayerIds(match.participant_ids, match.current_pick_index);
   const pendingRuns: RunRow[] = [];
@@ -648,7 +709,10 @@ async function chooseLegalSnakeSpinForCycle(client: PoolClient, lobby: LobbyRow,
   }
 
   for (const run of pendingRuns) {
-    const options = new Map<string, Spin>((await legalTeamEras(client, lobby, match, run, true, sharedSelectedIds)).map((spin) => [spinKey(spin), spin]));
+    const rawOptions = run.player_id === currentRun.player_id && currentRunOptions
+      ? currentRunOptions
+      : await legalTeamEras(client, lobby, match, run, true, sharedSelectedIds);
+    const options = new Map<string, Spin>(rawOptions.map((spin) => [spinKey(spin), spin]));
     if (!commonOptions) {
       commonOptions = options;
       continue;
@@ -757,8 +821,8 @@ async function maybeCompleteMatch(client: PoolClient, lobby: LobbyRow, matchId: 
   await client.query(`UPDATE lobbies SET status = 'results', active_match_id = $2, updated_at = now() WHERE id = $1`, [lobby.id, match.id]);
 }
 
-async function bumpLobbyVersion(client: PoolClient, lobbyId: string) {
-  await client.query<{ state_version: number }>(
+async function bumpLobbyVersion(client: PoolClient, lobbyId: string): Promise<LobbyRow> {
+  const result = await client.query<LobbyRow>(
     `UPDATE lobbies
      SET state_version = state_version + 1,
          updated_at = now(),
@@ -766,9 +830,10 @@ async function bumpLobbyVersion(client: PoolClient, lobbyId: string) {
          expires_at = ${expirationSql("now()")}
      WHERE id = $1
        AND status <> 'closed'
-     RETURNING state_version`,
+     RETURNING ${LOBBY_COLUMNS}`,
     [lobbyId],
   );
+  return result.rows[0];
 }
 
 async function recordEvent(client: PoolClient, lobbyId: string, matchId: string | null, playerId: string | null, type: string, payload: Record<string, unknown>) {

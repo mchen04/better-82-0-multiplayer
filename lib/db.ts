@@ -1,5 +1,5 @@
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
-import { loadGamePack, playerCostRows } from "./game-data";
+import { loadGamePack, loadGamePackMeta, playerCostRows } from "./game-data";
 import { expirationSql } from "./lobby-policy";
 
 let pool: Pool | null = null;
@@ -73,7 +73,44 @@ export async function ensureDatabaseReady() {
   return readyPromise;
 }
 
+async function isDatabaseReadyFast() {
+  const meta = loadGamePackMeta();
+  try {
+    const result = await getPool().query<{
+      version: string;
+      generated_from: string;
+      player_count: number;
+      team_era_count: number;
+    }>(
+      `SELECT v.version, v.generated_from, v.player_count, v.team_era_count
+       FROM game_pack_versions v
+       WHERE v.id = 'default'
+         AND EXISTS (
+           SELECT 1
+           FROM pg_attribute a
+           JOIN pg_class c ON c.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public'
+             AND c.relname = 'lobbies'
+             AND a.attname = 'tianna_mode'
+             AND NOT a.attisdropped
+         )`,
+    );
+    const current = result.rows[0];
+    return Boolean(
+      current &&
+        current.version === meta.version &&
+        current.generated_from === meta.generatedFrom &&
+        Number(current.player_count) === meta.playerCount &&
+        Number(current.team_era_count) === meta.teamEraCount,
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function prepareDatabase() {
+  if (await isDatabaseReadyFast()) return;
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
@@ -113,6 +150,7 @@ async function createSchema(client: PoolClient) {
     );
 
     CREATE INDEX IF NOT EXISTS player_seasons_team_era_idx ON player_seasons(team, era);
+    CREATE INDEX IF NOT EXISTS player_seasons_team_era_ovr_idx ON player_seasons(team, era, overall DESC, player_name ASC);
     CREATE INDEX IF NOT EXISTS player_seasons_positions_idx ON player_seasons USING gin(positions);
     CREATE INDEX IF NOT EXISTS player_seasons_search_idx ON player_seasons USING gin(to_tsvector('simple', search));
 
